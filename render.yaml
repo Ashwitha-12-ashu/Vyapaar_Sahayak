@@ -1,0 +1,38 @@
+databases:
+  - name: vyapaar-sahayak-db
+    databaseName: vyapaar_sahayak
+    user: vyapaar_sahayak_user
+    plan: free
+
+services:
+  - type: web
+    name: vyapaar-sahayak-api
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: bash build.sh
+    startCommand: gunicorn config.wsgi:application --bind 0.0.0.0:$PORT --workers 2
+    healthCheckPath: /api/health/
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: vyapaar-sahayak-db
+          property: connectionString
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEBUG
+        value: "False"
+      - key: SECURE_PROD
+        value: "True"
+      - key: USE_SQLITE
+        value: "False"
+      - key: PYTHON_VERSION
+        value: "3.12.10"
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        value: gpt-6-luna
+      - key: OPENAI_TRANSCRIBE_MODEL
+        value: gpt-transcribe
