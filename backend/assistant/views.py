@@ -334,7 +334,7 @@ class ChatView(APIView):
                 for m in recent_messages
             ]
 
-        business_context = build_business_context(request.user)
+        business_context = build_business_context(request.user, cleaned_message)
         safety_warning = detect_sensitive_data(cleaned_message)
 
         try:

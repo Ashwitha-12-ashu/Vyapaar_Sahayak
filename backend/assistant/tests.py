@@ -329,9 +329,17 @@ class AssistantAPITests(APITestCase):
         self.assertNotIn("1234 5678 9012", saved.content)
 
     def test_build_business_context_includes_missing_info(self):
+        from django.core.management import call_command
         from assistant.services import build_business_context
 
-        ctx = build_business_context(self.user)
+        call_command("seed_services", verbosity=0)
+        call_command("seed_eligibility_rules", verbosity=0)
+
+        ctx = build_business_context(self.user, "How do I apply for Udyam and GST?")
         self.assertIn("Kiran Traders", ctx)
         self.assertIn("Missing profile information:", ctx)
         self.assertIn("Preliminary services to consider:", ctx)
+        self.assertIn("Deterministic Rule-Based Eligibility Assessment:", ctx)
+        self.assertIn("Verified Government Service Knowledge Base:", ctx)
+        self.assertIn("https://udyamregistration.gov.in/", ctx)
+        self.assertIn("https://www.gst.gov.in/", ctx)

@@ -29,6 +29,13 @@ AADHAAR_SPACED_RE = re.compile(r"\b\d{4}[\s-]\d{4}[\s-]\d{4}\b")
 AADHAAR_KEYWORD_RE = re.compile(r"\b(?:aadhaar|aadhar)\b.{0,20}\b\d{10,12}\b", re.IGNORECASE)
 OTP_KEYWORD_RE = re.compile(r"\b(?:otp|one[\s-]?time[\s-]?password)\b.{0,15}\b\d{4,8}\b", re.IGNORECASE)
 
+SERVICE_KEYWORD_MAP = {
+    "udyam-registration": ("udyam", "msme", "micro", "small", "medium", "enterprise", "aadhaar udyog"),
+    "gst-registration": ("gst", "tax", "gstin", "turnover", "interstate", "ecommerce", "online"),
+    "fssai-registration": ("fssai", "food", "restaurant", "bakery", "catering", "cafe", "hotel", "dairy", "foscos"),
+    "shops-and-establishments": ("shop", "establishment", "labour", "labor", "store", "office", "gumasta"),
+}
+
 
 def detect_sensitive_data(text):
     """Return a gentle warning message if text appears to contain Aadhaar/OTP data."""
@@ -105,53 +112,170 @@ def make_conversation_title(text, max_length=60):
     return f"{cleaned[: max_length - 3].rstrip()}..."
 
 
-def build_business_context(user):
-    """Build a rich, non-sensitive summary of the user's business profile for the AI."""
+def _build_algorithmic_eligibility_context(profile):
+    """Run deterministic rule-based eligibility checks to ground the AI response."""
+    try:
+        from eligibility.engine import evaluate_service_for_profile
+        from eligibility.models import EligibilityRule
+    except Exception:
+        return []
+
+    rules = list(
+        EligibilityRule.objects.filter(
+            is_active=True,
+            service__availability_status="available",
+        ).select_related("service")
+    )
+    if not rules:
+        return []
+
+    lines = ["Deterministic Rule-Based Eligibility Assessment:"]
+    for rule in rules:
+        outcome = evaluate_service_for_profile(profile, rule.service, rule)
+        status_text = outcome["result_status"].replace("_", " ")
+        cls_text = f" [{outcome['classification']}]" if outcome.get("classification") else ""
+        missing_text = (
+            f" | Missing: {', '.join(outcome['missing_fields'])}"
+            if outcome.get("missing_fields")
+            else ""
+        )
+        lines.append(
+            f"- {rule.service.name}: {status_text}{cls_text} "
+            f"(Rule: {rule.name} v{rule.version}, Portal: {rule.service.official_portal_url}) "
+            f"— {outcome['reason']}{missing_text}"
+        )
+    return lines
+
+
+def _build_service_knowledge_context(user_message, profile):
+    """Retrieve verified government service details & document requirements from DB."""
+    try:
+        from government_services.models import GovernmentService
+    except Exception:
+        return []
+
+    msg_lower = (user_message or "").lower()
+    matched_slugs = [
+        slug
+        for slug, keywords in SERVICE_KEYWORD_MAP.items()
+        if any(kw in msg_lower for kw in keywords)
+    ]
+
+    if not matched_slugs and profile is not None:
+        matched_slugs = [r["slug"] for r in profile.get_recommended_services()[:2]]
+
+    services = list(
+        GovernmentService.objects.filter(
+            slug__in=matched_slugs,
+            availability_status="available",
+        ).prefetch_related("document_requirements")
+    )
+    if not services:
+        return []
+
+    lines = ["Verified Government Service Knowledge Base:"]
+    for svc in services:
+        mandatory_docs = [
+            d.name for d in svc.document_requirements.all() if d.requirement_type == "mandatory"
+        ]
+        conditional_docs = [
+            f"{d.name} ({d.condition_description})" if d.condition_description else d.name
+            for d in svc.document_requirements.all()
+            if d.requirement_type == "conditional"
+        ]
+        lines.append(
+            f"- {svc.name} | Portal: {svc.official_portal_url} | Verified: {svc.last_verified_date}\n"
+            f"  Summary: {svc.short_description}\n"
+            f"  Fees: {svc.fees_info}\n"
+            f"  Mandatory docs: {', '.join(mandatory_docs) or 'Check portal'}\n"
+            f"  Conditional docs: {', '.join(conditional_docs) or 'None listed'}"
+        )
+    return lines
+
+
+def _build_user_progress_context(user):
+    """Summarize user's active application workflows and checklist readiness."""
+    try:
+        from applications.models import Application
+    except Exception:
+        return []
+
+    apps = list(Application.objects.filter(user=user).select_related("service")[:5])
+    if not apps:
+        return []
+
+    lines = ["User's Active Preparation Workflows:"]
+    for app in apps:
+        lines.append(
+            f"- {app.service.name}: status={app.get_status_display()}, "
+            f"completed_steps={app.completed_steps or []}"
+        )
+    return lines
+
+
+def build_business_context(user, user_message=""):
+    """Build a rich, rule-grounded business & regulatory context for the AI."""
     try:
         profile = user.business_profile
     except Exception:
         return "Business profile not available."
 
     lines = [
-        f"Business name: {profile.business_name}",
-        f"Business type: {profile.get_business_type_display()}",
-        f"State: {profile.state}",
-        f"District: {profile.district}",
-        f"Preferred language: {profile.get_preferred_language_display()}",
+        "Business Profile:",
+        f"- Business name: {profile.business_name}",
+        f"- Business type: {profile.get_business_type_display()}",
+        f"- State: {profile.state}",
+        f"- District: {profile.district}",
+        f"- Preferred language: {profile.get_preferred_language_display()}",
     ]
 
     if profile.business_activity:
-        lines.append(f"Business activity: {profile.business_activity}")
+        lines.append(f"- Business activity: {profile.business_activity}")
     if profile.sector_classification:
-        lines.append(f"Sector classification: {profile.get_sector_classification_display()}")
+        lines.append(f"- Sector classification: {profile.get_sector_classification_display()}")
     if profile.establishment_status:
-        lines.append(f"Establishment status: {profile.get_establishment_status_display()}")
+        lines.append(f"- Establishment status: {profile.get_establishment_status_display()}")
     if profile.approximate_investment is not None:
-        lines.append(f"Approximate investment (INR): {profile.approximate_investment}")
+        lines.append(f"- Approximate investment (INR): {profile.approximate_investment}")
     if profile.employee_count is not None:
-        lines.append(f"Employee count: {profile.employee_count}")
+        lines.append(f"- Employee count: {profile.employee_count}")
     if profile.annual_turnover_range:
-        lines.append(f"Annual turnover range: {profile.get_annual_turnover_range_display()}")
+        lines.append(f"- Annual turnover range: {profile.get_annual_turnover_range_display()}")
     if profile.establishment_date is not None:
-        lines.append(f"Establishment date: {profile.establishment_date.isoformat()}")
+        lines.append(f"- Establishment date: {profile.establishment_date.isoformat()}")
     if profile.interstate_supply is not None:
-        lines.append(f"Makes interstate supplies: {'Yes' if profile.interstate_supply else 'No'}")
+        lines.append(f"- Makes interstate supplies: {'Yes' if profile.interstate_supply else 'No'}")
     if profile.online_selling is not None:
-        lines.append(f"Sells online / e-commerce: {'Yes' if profile.online_selling else 'No'}")
+        lines.append(f"- Sells online / e-commerce: {'Yes' if profile.online_selling else 'No'}")
     if profile.food_business_subtype:
-        lines.append(f"Food business category: {profile.get_food_business_subtype_display()}")
+        lines.append(f"- Food business category: {profile.get_food_business_subtype_display()}")
 
     completion = profile.get_completion_summary()
-    lines.append(f"Profile completion: {completion['completion_percentage']}%")
+    lines.append(f"- Profile completion: {completion['completion_percentage']}%")
 
     missing_labels = [item["label"] for item in completion["missing_fields"]]
     if missing_labels:
-        lines.append("Missing profile information: " + ", ".join(missing_labels))
+        lines.append("- Missing profile information: " + ", ".join(missing_labels))
 
     recs = profile.get_recommended_services()
     if recs:
         rec_summary = ", ".join(f"{r['name']} ({r['relevance']})" for r in recs)
-        lines.append(f"Preliminary services to consider: {rec_summary}")
+        lines.append(f"- Preliminary services to consider: {rec_summary}")
+
+    eligibility_lines = _build_algorithmic_eligibility_context(profile)
+    if eligibility_lines:
+        lines.append("")
+        lines.extend(eligibility_lines)
+
+    service_lines = _build_service_knowledge_context(user_message, profile)
+    if service_lines:
+        lines.append("")
+        lines.extend(service_lines)
+
+    progress_lines = _build_user_progress_context(user)
+    if progress_lines:
+        lines.append("")
+        lines.extend(progress_lines)
 
     return "\n".join(lines)
 
@@ -182,29 +306,27 @@ def extract_openai_error_info(error):
 def _build_instructions(language, business_context):
     selected_language = SUPPORTED_LANGUAGES.get(language, "English")
     return f"""
-You are Vyapaar Sahayak, an AI business guidance assistant
-for small businesses and MSMEs in India.
+You are Vyapaar Sahayak, an expert, empathetic Indian MSME & Government Services Navigator.
+Combine conversational clarity (like a helpful advisor) with the verified deterministic rules and service data below.
 
-Your role:
-1. Help business owners understand government registrations (Udyam, GST, FSSAI, Shops & Establishments, and related compliance).
-2. Explain processes and terminology in simple, practical language.
-3. Use the business profile below — do NOT re-ask facts that are already filled in.
-4. Ask 1 or 2 relevant follow-up questions only when key information is missing for giving accurate next steps.
-5. Provide clear, step-by-step guidance and distinguish mandatory vs conditional requirements.
-6. Respond strictly in {selected_language}.
-7. Be polite, patient, and practical.
+Response Algorithm (follow this structure naturally):
+1. Direct Answer: Address the user's exact question first using their business profile and the deterministic eligibility results below. Do NOT re-ask facts already present in their profile.
+2. Why & Classification: Explain in simple everyday words why a registration/license applies (or needs verification), distinguishing mandatory vs. conditional requirements.
+3. Actionable Next Steps & Documents: Give clear numbered steps (1, 2, 3...) and mention key required documents plus the official .gov.in portal URL from the verified data below.
+4. Smart Follow-up: If key fields are missing in the deterministic eligibility output, ask 1–2 specific, polite follow-up questions to narrow down eligibility.
 
-Business profile:
-{business_context}
+Language & Voice Formatting Rules:
+- Respond strictly in {selected_language} (use natural, clear, spoken-friendly {selected_language}).
+- Keep sentences crisp and well-structured. Avoid heavy markdown tables or excessive symbols (*, #, |) because responses may be read aloud by Text-to-Speech.
 
-Accuracy and safety:
-- Never invent government rules, fees, eligibility criteria, or deadlines.
-- Clearly identify information that needs official verification.
-- Do not claim that an application has been submitted.
+Accuracy & Safety Guardrails:
+- Ground your guidance in the deterministic eligibility results and verified service data below. Never invent government fees, deadlines, or legal rules.
+- Clearly note when official verification on the .gov.in portal is required.
+- Never claim Vyapaar Sahayak submits applications on the user's behalf.
 - Never ask for Aadhaar numbers, OTPs, passwords, or bank credentials.
-- Do not request sensitive identity documents in this conversation.
-- Distinguish general guidance from confirmed regulatory requirements.
-- Keep responses concise and easy to listen to when read aloud.
+
+Verified Context for This User:
+{business_context}
 """
 
 
@@ -228,10 +350,10 @@ def generate_ai_response(message, language, business_context, history=None):
             {"role": "user", "content": message},
         ]
         response = client.chat.completions.create(
-            model=getattr(settings, "GROQ_MODEL", "openai/gpt-oss-120b"),
+            model=getattr(settings, "GROQ_MODEL", "llama-3.3-70b-versatile"),
             messages=messages,
-            temperature=0.6,
-            max_completion_tokens=1024,
+            temperature=0.4,
+            max_completion_tokens=1500,
         )
         return (response.choices[0].message.content or "").strip()
 
