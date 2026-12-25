@@ -46,14 +46,51 @@ def detect_sensitive_data(text):
     return None
 
 
-def get_openai_client():
-    """Return a configured OpenAI client or raise ValueError if missing key."""
-    if not settings.OPENAI_API_KEY:
-        raise ValueError("OPENAI_API_KEY is not configured.")
+def resolve_ai_provider():
+    """Choose active AI provider ('groq' or 'openai') from settings."""
+    configured = getattr(settings, "AI_PROVIDER", "auto").lower()
+    groq_key = (getattr(settings, "GROQ_API_KEY", None) or "").strip()
+    openai_key = (getattr(settings, "OPENAI_API_KEY", None) or "").strip()
 
+    if configured == "groq":
+        if not groq_key:
+            raise ValueError("GROQ_API_KEY is not configured.")
+        return "groq"
+
+    if configured == "openai":
+        if not openai_key:
+            raise ValueError("OPENAI_API_KEY is not configured.")
+        return "openai"
+
+    if groq_key:
+        return "groq"
+    if openai_key:
+        return "openai"
+    raise ValueError("Neither GROQ_API_KEY nor OPENAI_API_KEY is configured.")
+
+
+def get_openai_client(provider=None):
+    """Return a configured OpenAI-compatible client for Groq or OpenAI."""
+    active_provider = provider or resolve_ai_provider()
+    timeout = getattr(settings, "OPENAI_TIMEOUT_SECONDS", 45.0)
+
+    if active_provider == "groq":
+        groq_key = (getattr(settings, "GROQ_API_KEY", None) or "").strip()
+        if not groq_key:
+            raise ValueError("GROQ_API_KEY is not configured.")
+        return OpenAI(
+            api_key=groq_key,
+            base_url="https://api.groq.com/openai/v1",
+            timeout=timeout,
+            max_retries=1,
+        )
+
+    openai_key = (getattr(settings, "OPENAI_API_KEY", None) or "").strip()
+    if not openai_key:
+        raise ValueError("OPENAI_API_KEY is not configured.")
     return OpenAI(
-        api_key=settings.OPENAI_API_KEY,
-        timeout=getattr(settings, "OPENAI_TIMEOUT_SECONDS", 45.0),
+        api_key=openai_key,
+        timeout=timeout,
         max_retries=1,
     )
 
@@ -142,11 +179,9 @@ def extract_openai_error_info(error):
     }
 
 
-def generate_ai_response(message, language, business_context, history=None):
-    """Send a user's message (with optional multi-turn history) to OpenAI Responses API."""
+def _build_instructions(language, business_context):
     selected_language = SUPPORTED_LANGUAGES.get(language, "English")
-
-    instructions = f"""
+    return f"""
 You are Vyapaar Sahayak, an AI business guidance assistant
 for small businesses and MSMEs in India.
 
@@ -172,18 +207,41 @@ Accuracy and safety:
 - Keep responses concise and easy to listen to when read aloud.
 """
 
-    if history:
-        trimmed = list(history)[-MAX_HISTORY_MESSAGES:]
-        input_payload = [
-            {"role": item["role"], "content": item["content"]}
-            for item in trimmed
-            if item.get("role") in {"user", "assistant"} and item.get("content")
+
+def generate_ai_response(message, language, business_context, history=None):
+    """Send a user's message (with optional multi-turn history) to Groq or OpenAI."""
+    provider = resolve_ai_provider()
+    instructions = _build_instructions(language, business_context)
+    client = get_openai_client(provider)
+
+    trimmed = list(history)[-MAX_HISTORY_MESSAGES:] if history else []
+    history_messages = [
+        {"role": item["role"], "content": item["content"]}
+        for item in trimmed
+        if item.get("role") in {"user", "assistant"} and item.get("content")
+    ]
+
+    if provider == "groq":
+        messages = [
+            {"role": "system", "content": instructions},
+            *history_messages,
+            {"role": "user", "content": message},
         ]
-        input_payload.append({"role": "user", "content": message})
+        response = client.chat.completions.create(
+            model=getattr(settings, "GROQ_MODEL", "openai/gpt-oss-120b"),
+            messages=messages,
+            temperature=0.6,
+            max_completion_tokens=1024,
+        )
+        return (response.choices[0].message.content or "").strip()
+
+    if history_messages:
+        input_payload = [
+            *history_messages,
+            {"role": "user", "content": message},
+        ]
     else:
         input_payload = message
-
-    client = get_openai_client()
 
     response = client.responses.create(
         model=getattr(settings, "OPENAI_MODEL", "gpt-6-luna"),
@@ -195,20 +253,31 @@ Accuracy and safety:
 
 
 def transcribe_audio_file(audio_file, language="en"):
-    """Transcribe an uploaded audio file using OpenAI audio transcription."""
+    """Transcribe an uploaded audio file using Groq Whisper or OpenAI transcription."""
+    provider = resolve_ai_provider()
     selected_language = language if language in SUPPORTED_LANGUAGES else "en"
-    client = get_openai_client()
+    client = get_openai_client(provider)
 
     safe_name = os.path.basename(audio_file.name or "recording.webm")
     audio_bytes = audio_file.read()
+    file_tuple = (
+        safe_name,
+        audio_bytes,
+        audio_file.content_type or "application/octet-stream",
+    )
+
+    if provider == "groq":
+        transcription = client.audio.transcriptions.create(
+            model=getattr(settings, "GROQ_TRANSCRIBE_MODEL", "whisper-large-v3"),
+            file=file_tuple,
+            language=selected_language,
+            response_format="json",
+        )
+        return (transcription.text or "").strip()
 
     transcription = client.audio.transcriptions.create(
         model=getattr(settings, "OPENAI_TRANSCRIBE_MODEL", "gpt-transcribe"),
-        file=(
-            safe_name,
-            audio_bytes,
-            audio_file.content_type or "application/octet-stream",
-        ),
+        file=file_tuple,
         languages=[selected_language],
     )
 

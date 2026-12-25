@@ -259,9 +259,10 @@ class AssistantAPITests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(response.data["code"], "invalid_file")
 
+    @patch("assistant.services.resolve_ai_provider", return_value="openai")
     @patch("assistant.services.get_openai_client")
     def test_service_uses_responses_multiturn_and_transcribe_sdks(
-        self, mock_client_factory
+        self, mock_client_factory, _mock_provider
     ):
         mock_client = MagicMock()
         mock_client.responses.create.return_value = MagicMock(output_text="Guidance text")
@@ -289,6 +290,31 @@ class AssistantAPITests(APITestCase):
         self.assertEqual(txt, "Namaste")
         _, trans_kwargs = mock_client.audio.transcriptions.create.call_args
         self.assertEqual(trans_kwargs["languages"], ["hi"])
+
+    @patch("assistant.services.resolve_ai_provider", return_value="groq")
+    @patch("assistant.services.get_openai_client")
+    def test_service_uses_groq_chat_and_whisper_when_configured(
+        self, mock_client_factory, _mock_provider
+    ):
+        mock_client = MagicMock()
+        mock_choice = MagicMock()
+        mock_choice.message.content = "Groq guidance"
+        mock_client.chat.completions.create.return_value = MagicMock(choices=[mock_choice])
+        mock_client.audio.transcriptions.create.return_value = MagicMock(text="Vanakkam")
+        mock_client_factory.return_value = mock_client
+
+        from assistant.services import generate_ai_response, transcribe_audio_file
+
+        ans = generate_ai_response("Hello", "te", "Business: Demo")
+        self.assertEqual(ans, "Groq guidance")
+        _, chat_kwargs = mock_client.chat.completions.create.call_args
+        self.assertEqual(chat_kwargs["messages"][0]["role"], "system")
+
+        audio = SimpleUploadedFile("clip.webm", b"webm-bytes", content_type="audio/webm")
+        txt = transcribe_audio_file(audio, "te")
+        self.assertEqual(txt, "Vanakkam")
+        _, trans_kwargs = mock_client.audio.transcriptions.create.call_args
+        self.assertEqual(trans_kwargs["language"], "te")
 
     @patch("assistant.views.generate_ai_response", return_value="Please keep sensitive data private.")
     def test_sensitive_data_warning_and_redaction(self, _mock_gen):
